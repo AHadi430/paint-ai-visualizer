@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getShades, uploadPhoto } from './api';
 import { useFavorites } from './lib/favorites';
+import { loadSession, saveSession } from './lib/session';
 import { HomeScreen, type Section } from './screens/HomeScreen';
 import { IdentifyScreen } from './screens/IdentifyScreen';
 import { PaintScreen } from './screens/PaintScreen';
@@ -9,15 +10,25 @@ import type { Photo, Shade } from './types';
 
 type Screen = 'home' | Section;
 
+type SavedApp = { screen: Screen; photo?: Photo };
+
 export default function App() {
-  const [screen, setScreen] = useState<Screen>('home');
+  // Brought back if the page was reloaded while the app was in the
+  // background, so it opens where it was.
+  const [resumed] = useState(() => loadSession<SavedApp>('app'));
+
+  const [screen, setScreen] = useState<Screen>(resumed?.screen ?? 'home');
   const [shades, setShades] = useState<Shade[]>([]);
   const { favorites, toggle: toggleFavorite } = useFavorites();
 
   // One photo shared by Paint and Identify, so a colour found in
   // Identify can be tried on the same wall straight away.
-  const [photo, setPhoto] = useState<Photo>();
+  const [photo, setPhoto] = useState<Photo | undefined>(resumed?.photo);
   const [uploading, setUploading] = useState(false);
+
+  useEffect(() => {
+    saveSession('app', { screen, photo } satisfies SavedApp);
+  }, [screen, photo]);
 
   const [pendingShade, setPendingShade] = useState<Shade>();
 

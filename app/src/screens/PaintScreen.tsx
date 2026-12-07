@@ -31,6 +31,7 @@ import { ShadePicker } from '../components/ShadePicker';
 import { Sheet } from '../components/Sheet';
 import { successFeedback, tapFeedback } from '../lib/haptics';
 import { highlightUrl, maskContains, maskOverlap } from '../lib/mask';
+import { loadSession, saveSession } from '../lib/session';
 import { shareOrSave } from '../lib/share';
 import type { Photo, Point, Scheme, Shade, Stroke, Wall } from '../types';
 
@@ -50,6 +51,26 @@ type Props = {
 };
 
 type Tool = 'tap' | 'edges' | 'erase';
+
+/** The work on a photo, kept so it survives a reload (lib/session). */
+type SavedWork = {
+  photoId: string;
+  original?: Photo;
+  walls: Wall[];
+  wallCounter: number;
+  schemes: Scheme[];
+  activeId: string;
+  history: { schemes: Scheme[]; activeId: string }[];
+  selectedId?: string;
+  tool: Tool;
+  strokes: Stroke[];
+  brushOp: 'add' | 'remove';
+  brushSize: number;
+  undoableEdges: string[];
+  /** Still finding the walls, or painting a change, when saved. */
+  detecting: boolean;
+  rendering: boolean;
+};
 
 const SCHEME_IDS = ['a', 'b', 'c'];
 const MAX_SCHEMES = SCHEME_IDS.length;
@@ -138,24 +159,36 @@ export function PaintScreen({
   onHome,
   notify,
 }: Props) {
-  const [walls, setWalls] = useState<Wall[]>([]);
-  const [schemes, setSchemes] = useState<Scheme[]>([{ id: 'a', colors: {} }]);
-  const [activeId, setActiveId] = useState('a');
-  const [history, setHistory] = useState<{ schemes: Scheme[]; activeId: string }[]>([]);
+  // Work on this photo from before the page was reloaded, if any.
+  const [resumed] = useState(() => {
+    const work = loadSession<SavedWork>('paint');
+    return work && work.photoId === photo?.id ? work : undefined;
+  });
 
-  const [selectedId, setSelectedId] = useState<string>();
+  const [walls, setWalls] = useState<Wall[]>(resumed?.walls ?? []);
+  const [schemes, setSchemes] = useState<Scheme[]>(
+    resumed?.schemes ?? [{ id: 'a', colors: {} }]
+  );
+  const [activeId, setActiveId] = useState(resumed?.activeId ?? 'a');
+  const [history, setHistory] = useState<{ schemes: Scheme[]; activeId: string }[]>(
+    resumed?.history ?? []
+  );
+
+  const [selectedId, setSelectedId] = useState<string | undefined>(resumed?.selectedId);
   const [comparing, setComparing] = useState(false);
   const [busy, setBusy] = useState<string>();
   const [detecting, setDetecting] = useState(false);
 
-  const [tool, setTool] = useState<Tool>('tap');
-  const [strokes, setStrokes] = useState<Stroke[]>([]);
-  const [brushOp, setBrushOp] = useState<'add' | 'remove'>('add');
-  const [brushSize, setBrushSize] = useState(26);
-  const [undoableEdges, setUndoableEdges] = useState<Set<string>>(new Set());
+  const [tool, setTool] = useState<Tool>(resumed?.tool ?? 'tap');
+  const [strokes, setStrokes] = useState<Stroke[]>(resumed?.strokes ?? []);
+  const [brushOp, setBrushOp] = useState<'add' | 'remove'>(resumed?.brushOp ?? 'add');
+  const [brushSize, setBrushSize] = useState(resumed?.brushSize ?? 26);
+  const [undoableEdges, setUndoableEdges] = useState<Set<string>>(
+    () => new Set(resumed?.undoableEdges)
+  );
 
   /** The photo as uploaded, before any clean-up. */
-  const [original, setOriginal] = useState<Photo>();
+  const [original, setOriginal] = useState<Photo | undefined>(resumed?.original);
 
   const [sheet, setSheet] = useState<'photo' | 'clean' | 'compare'>();
   const [previewId, setPreviewId] = useState('a');
@@ -166,7 +199,9 @@ export function PaintScreen({
   /** A new colour is being rendered in the background. */
   const [updating, setUpdating] = useState(false);
 
-  const wallCounter = useRef(0);
+  // Numbers the walls picked by a tap. Kept with the work: reusing a
+  // number would overwrite that wall's outline on the server.
+  const wallCounter = useRef(resumed?.wallCounter ?? 0);
 
   // Latest values for async work (state captured in closures goes stale).
   const wallsRef = useRef(walls);
@@ -209,27 +244,43 @@ export function PaintScreen({
   // New photo: start a new project and find its walls automatically.
   // ---------------------------------------------------------------
 
+  // The photo the walls and colours belong to. Starts as the photo of
+  // work brought back after a reload, so that work carries on.
+  const projectPhoto = useRef(resumed?.photoId);
+
   useEffect(() => {
     photoIdRef.current = photo?.id;
 
     if (photo && replacingTo.current === photo.id) {
       replacingTo.current = undefined;
+      projectPhoto.current = photo.id;
       return;
     }
 
-    setWalls([]);
-    setSchemes([{ id: 'a', colors: {} }]);
-    setActiveId('a');
-    setHistory([]);
-    setSelectedId(undefined);
-    setComparing(false);
-    setTool('tap');
-    setStrokes([]);
-    setUndoableEdges(new Set());
-    setSheet(undefined);
-    setOriginal(photo);
+    const resuming = !!photo && projectPhoto.current === photo.id;
+    projectPhoto.current = photo?.id;
 
-    if (!photo) {
+    if (resuming) {
+      // A change was still being painted when the page reloaded.
+      if (resumed?.rendering) {
+        void scheduleRender();
+      }
+    } else {
+      setWalls([]);
+      setSchemes([{ id: 'a', colors: {} }]);
+      setActiveId('a');
+      setHistory([]);
+      setSelectedId(undefined);
+      setComparing(false);
+      setTool('tap');
+      setStrokes([]);
+      setUndoableEdges(new Set());
+      setSheet(undefined);
+      setOriginal(photo);
+    }
+
+    // Resumed work only needs its walls found if that hadn't finished.
+    if (!photo || (resuming && !resumed?.detecting)) {
       return;
     }
 
@@ -277,6 +328,47 @@ export function PaintScreen({
       cancelled = true;
     };
   }, [photo?.id]);
+
+  // Keep the work, so it comes back if the page reloads while the app
+  // is in the background.
+  useEffect(() => {
+    if (!photo) {
+      return;
+    }
+
+    saveSession('paint', {
+      photoId: photo.id,
+      original,
+      walls,
+      wallCounter: wallCounter.current,
+      schemes,
+      activeId,
+      history,
+      selectedId,
+      tool,
+      strokes,
+      brushOp,
+      brushSize,
+      undoableEdges: [...undoableEdges],
+      detecting,
+      rendering: updating,
+    } satisfies SavedWork);
+  }, [
+    photo?.id,
+    original,
+    walls,
+    schemes,
+    activeId,
+    history,
+    selectedId,
+    tool,
+    strokes,
+    brushOp,
+    brushSize,
+    undoableEdges,
+    detecting,
+    updating,
+  ]);
 
   // ---------------------------------------------------------------
   // Overlays: the selected wall, and outlines of tappable walls.
